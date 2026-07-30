@@ -1,0 +1,235 @@
+// WorkConnect India — core data model
+// Covers Phase 1: auth, worker profiles, location search, bookings, reviews.
+// Payment/Chat/LiveTracking tables are added in later phases once those
+// integrations (Razorpay, Socket.io, Google Maps) are wired in — see README.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  WORKER
+  ADMIN
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum BookingStatus {
+  REQUESTED   // customer submitted, awaiting worker response
+  QUOTED      // worker sent a price quote
+  ACCEPTED    // customer accepted quote, job confirmed
+  EN_ROUTE    // worker on the way (live tracking phase)
+  ARRIVED     // worker reached location, OTP verification pending
+  IN_PROGRESS // OTP verified, work started
+  COMPLETED   // worker marked done, awaiting customer confirmation
+  CONFIRMED   // customer confirmed, payment settled
+  CANCELLED
+  DISPUTED
+}
+
+model User {
+  id            String    @id @default(uuid())
+  email         String?   @unique
+  phone         String    @unique
+  passwordHash  String
+  role          Role      @default(CUSTOMER)
+  fullName      String
+  avatarUrl     String?
+  isPhoneVerified Boolean @default(false)
+  isEmailVerified Boolean @default(false)
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  workerProfile WorkerProfile?
+  addresses     Address[]
+  bookingsMade  Booking[]       @relation("CustomerBookings")
+  reviewsGiven  Review[]        @relation("ReviewAuthor")
+  refreshTokens RefreshToken[]
+
+  @@index([role])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  revoked   Boolean  @default(false)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Address {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label      String   // "Home", "Office", etc.
+  line1      String
+  line2      String?
+  city       String
+  state      String
+  pincode    String
+  latitude   Float
+  longitude  Float
+  isDefault  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  bookings   Booking[]
+
+  @@index([userId])
+  @@map("addresses")
+}
+
+model ServiceCategory {
+  id          String   @id @default(uuid())
+  name        String   @unique   // "Electrician", "Plumber", custom professions allowed
+  slug        String   @unique
+  icon        String?
+  isCustom    Boolean  @default(false) // true for user-submitted professions pending review
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  workers     WorkerProfile[]
+  bookings    Booking[]
+
+  @@map("service_categories")
+}
+
+model WorkerProfile {
+  id                 String              @id @default(uuid())
+  userId             String              @unique
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  categoryId         String
+  category           ServiceCategory     @relation(fields: [categoryId], references: [id])
+  skills             String[]            @default([])
+  bio                String?
+  yearsExperience    Int                 @default(0)
+  languages          String[]            @default([])
+
+  hourlyRate         Decimal?            @db.Decimal(10, 2)
+  calloutFee         Decimal?            @db.Decimal(10, 2)
+
+  serviceRadiusKm    Float               @default(5)
+  baseLatitude       Float
+  baseLongitude      Float
+
+  isAvailable        Boolean             @default(false) // live availability toggle
+  verificationStatus VerificationStatus  @default(UNVERIFIED)
+
+  aadhaarUrl         String?
+  panUrl             String?
+  drivingLicenseUrl  String?
+  skillCertUrl       String?
+  policeVerificationUrl String?
+
+  ratingAvg          Float               @default(0)
+  ratingCount        Int                 @default(0)
+  completedJobs      Int                 @default(0)
+
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  bookings           Booking[]
+  reviews            Review[]
+
+  // Coarse bounding-box index columns speed up the haversine pre-filter
+  // in worker.service.ts — see comment there.
+  @@index([categoryId, isAvailable])
+  @@index([baseLatitude, baseLongitude])
+  @@map("worker_profiles")
+}
+
+model Booking {
+  id              String        @id @default(uuid())
+
+  customerId      String
+  customer        User          @relation("CustomerBookings", fields: [customerId], references: [id])
+
+  workerId        String
+  worker          WorkerProfile @relation(fields: [workerId], references: [id])
+
+  categoryId      String
+  category        ServiceCategory @relation(fields: [categoryId], references: [id])
+
+  addressId       String
+  address         Address       @relation(fields: [addressId], references: [id])
+
+  description     String
+  photoUrls       String[]      @default([])
+
+  status          BookingStatus @default(REQUESTED)
+  quotedPrice     Decimal?      @db.Decimal(10, 2)
+  finalPrice      Decimal?      @db.Decimal(10, 2)
+
+  scheduledFor    DateTime?
+  otpCode         String?       // generated on ACCEPTED, verified on ARRIVED -> IN_PROGRESS
+  otpVerifiedAt   DateTime?
+
+  cancelledBy     Role?
+  cancelReason    String?
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  review          Review?
+  statusHistory   BookingStatusEvent[]
+
+  @@index([customerId])
+  @@index([workerId])
+  @@index([status])
+  @@map("bookings")
+}
+
+// Full audit trail of every status transition — needed for disputes,
+// support tickets, and the admin panel's booking timeline view.
+model BookingStatusEvent {
+  id         String        @id @default(uuid())
+  bookingId  String
+  booking    Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  fromStatus BookingStatus?
+  toStatus   BookingStatus
+  changedBy  Role
+  note       String?
+  createdAt  DateTime      @default(now())
+
+  @@index([bookingId])
+  @@map("booking_status_events")
+}
+
+model Review {
+  id          String        @id @default(uuid())
+  bookingId   String        @unique
+  booking     Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  authorId    String
+  author      User          @relation("ReviewAuthor", fields: [authorId], references: [id])
+
+  workerId    String
+  worker      WorkerProfile @relation(fields: [workerId], references: [id])
+
+  rating      Int           // 1-5
+  comment     String?
+  photoUrls   String[]      @default([])
+
+  createdAt   DateTime      @default(now())
+
+  @@index([workerId])
+  @@map("reviews")
+}

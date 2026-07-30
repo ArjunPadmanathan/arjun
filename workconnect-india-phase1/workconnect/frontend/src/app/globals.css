@@ -1,0 +1,59 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-surface text-ink font-body antialiased;
+  }
+  h1, h2, h3, h4 {
+    @apply font-display;
+  }
+  /* Visible keyboard focus everywhere — never suppressed for aesthetics. */
+  :focus-visible {
+    @apply outline-none ring-2 ring-primary ring-offset-2 ring-offset-surface rounded-md;
+  }
+}
+
+@layer components {
+  /*
+   * Signature element: the "verification strip". Trust is the entire
+   * value proposition of letting a stranger into your home, so every
+   * worker touchpoint (card, profile, booking confirmation) carries this
+   * same stamped, ticket-like badge row instead of generic checkmarks.
+   * The notches reference a punched ID card / ticket stub.
+   */
+  .verify-strip {
+    @apply relative flex items-center gap-3 rounded-lg bg-ink text-surface px-3 py-2 font-data text-xs tracking-wide;
+  }
+  .verify-strip::before,
+  .verify-strip::after {
+    content: '';
+    @apply absolute top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-surface;
+  }
+  .verify-strip::before {
+    @apply -left-1.5;
+  }
+  .verify-strip::after {
+    @apply -right-1.5;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-primary px-5 py-3 font-display font-semibold text-white transition-colors hover:bg-primary-dark disabled:opacity-50 disabled:pointer-events-none;
+  }
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-white px-5 py-3 font-display font-semibold text-ink border border-slate-200 transition-colors hover:bg-slate-50 disabled:opacity-50 disabled:pointer-events-none;
+  }
+  .btn-accent {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 font-display font-semibold text-ink transition-colors hover:bg-accent-dark disabled:opacity-50 disabled:pointer-events-none;
+  }
+  .card {
+    @apply rounded-2xl bg-surface-card shadow-card border border-slate-100;
+  }
+  .input {
+    @apply w-full rounded-xl border border-slate-200 bg-white px-4 py-3 font-body text-ink placeholder:text-slate-400 focus-visible:border-primary;
+  }
+  .label {
+    @apply block text-sm font-medium text-slate-600 mb-1.5;
+  }
+}
