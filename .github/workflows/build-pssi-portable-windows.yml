@@ -1,0 +1,183 @@
+name: Build PSSi v13 Portable Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'PSSi_v13_ENGINEERING_FIXED_SOFTWARE_COMPLETE_20260825.zip'
+      - '.github/workflows/build-pssi-portable-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-portable:
+    runs-on: windows-2025
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Windows Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.x'
+          architecture: x64
+          cache: pip
+
+      - name: Extract PSSi source
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE 'PSSi_v13_ENGINEERING_FIXED_SOFTWARE_COMPLETE_20260825.zip'
+          if (!(Test-Path $zip)) { throw "PSSi ZIP not found: $zip" }
+          New-Item -ItemType Directory -Force -Path build\source | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath build\source -Force
+          $roots = Get-ChildItem build\source -Directory
+          if ($roots.Count -eq 1) {
+            $root = $roots[0].FullName
+          } else {
+            $root = (Resolve-Path build\source).Path
+          }
+          "PSSI_SOURCE=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "PSSi source: $root"
+
+      - name: Install build tooling
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install pyinstaller
+
+      - name: Install all declared PSSi dependencies
+        shell: pwsh
+        run: |
+          $req = Get-ChildItem -Path $env:PSSI_SOURCE -Filter requirements*.txt -Recurse | Select-Object -First 1
+          if ($null -eq $req) {
+            throw 'No requirements*.txt found in the PSSi source package.'
+          }
+          Write-Host "Using requirements: $($req.FullName)"
+          python -m pip install -r $req.FullName
+
+      - name: Validate real dependency imports
+        shell: pwsh
+        run: |
+          python -c "import numpy, scipy, PyQt6, psutil, h5py; print('REAL_DEPENDENCIES_OK'); print('numpy', numpy.__version__); print('scipy', scipy.__version__); print('PyQt6', PyQt6.__path__); print('psutil', psutil.__version__); print('h5py', h5py.__version__)"
+
+      - name: Locate application entry point
+        shell: pwsh
+        run: |
+          $candidates = @('main.py','run.py','app.py','launcher.py','PSSi.py')
+          $found = $null
+          foreach ($name in $candidates) {
+            $hit = Get-ChildItem -Path $env:PSSI_SOURCE -Filter $name -Recurse -File | Where-Object { $_.FullName -notmatch '\\(test|tests|__pycache__|build|dist)\\' } | Select-Object -First 1
+            if ($hit) { $found = $hit; break }
+          }
+          if ($null -eq $found) {
+            throw 'Could not identify a PSSi Python entry point. Expected main.py, run.py, app.py, launcher.py, or PSSi.py.'
+          }
+          "PSSI_ENTRY=$($found.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Entry point: $($found.FullName)"
+
+      - name: Build real Windows one-folder executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build\pyinstaller | Out-Null
+          $entry = $env:PSSI_ENTRY
+          $work = (Resolve-Path build\pyinstaller).Path
+          $dist = (Resolve-Path build).Path + '\portable'
+          $spec = Join-Path $work 'PSSi.spec'
+          @"
+from PyInstaller.utils.hooks import collect_all
+from pathlib import Path
+
+source = r'''$entry'''
+
+binaries=[]
+datas=[]
+hiddenimports=[]
+for pkg in ['numpy','scipy','PyQt6','psutil','h5py','matplotlib']:
+    try:
+        b,d,h = collect_all(pkg)
+        binaries += b
+        datas += d
+        hiddenimports += h
+    except Exception:
+        pass
+
+# Include the complete original PSSi source tree as application data.
+datas.append((r'''$env:PSSI_SOURCE''', 'PSSi_source'))
+
+a = Analysis([source], pathex=[r'''$env:PSSI_SOURCE'''], binaries=binaries, datas=datas, hiddenimports=hiddenimports, noarchive=False)
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, a.binaries, a.datas, name='PSSi', console=True)
+coll = COLLECT(exe, a.binaries, a.datas, name='PSSi')
+"@ | Set-Content -Path $spec -Encoding utf8
+          pyinstaller --clean --noconfirm $spec
+          if (!(Test-Path build\pyinstaller\dist\PSSi\PSSi.exe)) { throw 'PyInstaller did not produce PSSi.exe' }
+          Copy-Item -Recurse -Force build\pyinstaller\dist\PSSi $dist
+
+      - name: Add standalone launcher and runtime verification
+        shell: pwsh
+        run: |
+          $dist = 'build\portable\PSSi'
+          @'
+@echo off
+setlocal
+cd /d "%~dp0"
+if not exist "PSSi.exe" (
+  echo PSSi.exe is missing.
+  exit /b 1
+)
+PSSi.exe
+exit /b %ERRORLEVEL%
+'@ | Set-Content -Path "$dist\PSSi.bat" -Encoding ascii
+          @'
+import sys
+from pathlib import Path
+required = ['numpy','scipy','PyQt6','psutil','h5py']
+for name in required:
+    __import__(name)
+print('PSSi portable runtime verification: PASS')
+print('Python:', sys.version)
+print('Executable:', sys.executable)
+print('Bundle:', Path(__file__).resolve().parent)
+'@ | Set-Content -Path "$dist\verify_runtime.py" -Encoding utf8
+
+      - name: Verify bundled executable exists and report size
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path build\portable\PSSi\PSSi.exe
+          $files = Get-ChildItem -Recurse -File build\portable\PSSi
+          $bytes = ($files | Measure-Object Length -Sum).Sum
+          Write-Host "PSSi.exe: $exe"
+          Write-Host ("Portable bundle size: {0:N2} MB" -f ($bytes / 1MB))
+          if ($bytes -lt 50MB) { throw 'Portable bundle is unexpectedly small; refusing to publish an incomplete dependency bundle.' }
+
+      - name: Smoke-test executable startup
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath (Resolve-Path build\portable\PSSi\PSSi.exe) -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) {
+            if ($p.ExitCode -ne 0) { throw "PSSi executable exited during smoke test with code $($p.ExitCode)" }
+          } else {
+            Stop-Process -Id $p.Id -Force
+          }
+
+      - name: Package single ZIP
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE 'PSSi_v13_PORTABLE_WINDOWS.zip'
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path 'build\portable\PSSi\*' -DestinationPath $zip -CompressionLevel Optimal
+          $size = (Get-Item $zip).Length
+          Write-Host ("Final ZIP size: {0:N2} MB" -f ($size / 1MB))
+          if ($size -lt 20MB) { throw 'Final ZIP is unexpectedly small; refusing to publish it.' }
+
+      - name: Upload final single ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: PSSi-v13-PORTABLE-WINDOWS
+          path: PSSi_v13_PORTABLE_WINDOWS.zip
+          if-no-files-found: error
+          retention-days: 30
